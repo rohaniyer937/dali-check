@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Typeface;
 import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
@@ -15,112 +16,294 @@ import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
-/** Tiny test: can this phone talk to the Tridonic DALI USB? */
+import java.io.IOException;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * DALI driver tester, version 1.
+ *
+ * Every command goes to "everyone" (DALI calls this broadcast), so a new
+ * driver needs no address. Connect one driver at a time.
+ * It only reads and controls: no addresses, saved settings or driver current
+ * are changed.
+ */
 public class MainActivity extends Activity {
-    private static final int VENDOR = 0x17B5, PRODUCT = 0x0020;
+    private static final int VENDOR = 0x17B5, PRODUCT = 0x0020; // Tridonic DALI USB
     private static final String PERMISSION = "com.example.dalicheck.USB";
 
+    // First byte of a DALI message
+    private static final int EVERYONE = 0xFF, EVERYONE_LEVEL = 0xFE;
+    private static final int SET_DTR0 = 0xA3, SET_DTR1 = 0xC3, ENABLE_TYPE = 0xC1;
+    // Second byte: commands and questions
+    private static final int OFF = 0x00, MAXIMUM = 0x05;
+    private static final int PRESENT = 0x91, LAMP_FAILURE = 0x92, DEVICE_TYPE = 0x99;
+    private static final int NEXT_TYPE = 0xA7, ACTUAL_LEVEL = 0xA0, MAX_LEVEL = 0xA1;
+    private static final int MIN_LEVEL = 0xA2, READ_DTR0 = 0x98;
+    // Colour (DT8) commands
+    private static final int SET_TC = 0xE7, ACTIVATE = 0xE2, QUERY_COLOUR = 0xFA;
+    private static final int TC_NOW = 2, TC_COOLEST = 128, TC_WARMEST = 130;
+
+    private static final int NO_REPLY = -1, COLLISION = -2, WAITING = -3;
+    private static final int GREEN = 0xFF2E9E44, RED = 0xFFD93025;
+
+    /** The interface was unplugged. */
+    private static class Gone extends IOException {
+        Gone() { super("DALI USB disconnected"); }
+    }
+
+    /** Facts that do not change while one driver stays connected. */
+    private static class Facts {
+        int min = -1, max = -1, warm = 0, cool = 0;
+        boolean colourDriver;
+    }
+
+    private static class Step {
+        final String text;
+        final boolean ok;
+        Step(boolean ok, String text) { this.ok = ok; this.text = text; }
+    }
+
+    private interface Job { void run() throws IOException; }
+
+    // All USB work happens on this one thread, one command at a time.
+    private final ScheduledExecutorService io = Executors.newSingleThreadScheduledExecutor();
     private UsbManager usb;
     private UsbDeviceConnection link;
     private UsbInterface port;
     private UsbEndpoint in, out;
-    private TextView log;
+    private Facts facts;
     private int ticket;
-    private boolean busy;
+    private boolean asked, driverWasThere;
+    private volatile boolean visible, testing, closing;
 
-    private final BroadcastReceiver answer = new BroadcastReceiver() {
+    private final AtomicInteger newLevel = new AtomicInteger(-1);
+    private final AtomicInteger newKelvin = new AtomicInteger(-1);
+
+    private TextView status, detail, verdict, level, colourLabel;
+    private Button connectButton, testButton, onButton, offButton;
+    private SeekBar dim, colour;
+    private LinearLayout results, colourBox;
+    private int warmest;
+    private boolean dragging;
+
+    private final BroadcastReceiver usbNews = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) connect();
-            else say("Permission was not given.");
+            if (PERMISSION.equals(intent.getAction())) {
+                if (!intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                    showStatus("Permission not given", "Tap Connect to ask again.", RED);
+                }
+            } else {
+                io.execute(() -> {
+                    asked = false;
+                    UsbDevice still = find();
+                    if (still == null) disconnect();
+                });
+            }
         }
     };
+
+    // ---------------------------------------------------------------- screen
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         usb = (UsbManager) getSystemService(Context.USB_SERVICE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(40, 40, 40, 40);
-        button(page, "1. Connect", this::connect);
-        button(page, "2. Any driver there?", () -> send("ask", 0x91));
-        button(page, "Off", () -> send("off", 0x00));
-        button(page, "On", () -> send("on", 0x05));
-        log = new TextView(this);
-        log.setTextSize(16);
-        page.addView(log);
+        page.setPadding(48, 48, 48, 48);
+
+        text(page, 14).setText("DALI tester, version 1.0");
+        status = text(page, 24);
+        status.setTypeface(Typeface.DEFAULT_BOLD);
+        detail = text(page, 16);
+        connectButton = button(page, "Connect", () -> io.execute(() -> asked = false));
+
+        testButton = button(page, "TEST DRIVER", this::startTest);
+        testButton.setTextSize(22);
+        testButton.setPadding(0, 48, 0, 48);
+
+        verdict = text(page, 40);
+        verdict.setTypeface(Typeface.DEFAULT_BOLD);
+        results = new LinearLayout(this);
+        results.setOrientation(LinearLayout.VERTICAL);
+        page.addView(results);
+
+        onButton = button(page, "On", () -> submit(() -> exchange(EVERYONE, MAXIMUM)));
+        offButton = button(page, "Off", () -> submit(() -> exchange(EVERYONE, OFF)));
+
+        level = text(page, 16);
+        level.setText("Brightness");
+        dim = slider(page, 100);
+        dim.setOnSeekBarChangeListener(new Drag() {
+            @Override
+            public void moved(int percent) {
+                level.setText("Brightness " + percent + " %");
+                latest(newLevel, percent, value -> exchange(EVERYONE_LEVEL, arcFor(value)));
+            }
+        });
+
+        colourBox = new LinearLayout(this);
+        colourBox.setOrientation(LinearLayout.VERTICAL);
+        colourLabel = text(colourBox, 16);
+        colour = slider(colourBox, 1);
+        colour.setOnSeekBarChangeListener(new Drag() {
+            @Override
+            public void moved(int above) {
+                int kelvin = warmest + above;
+                colourLabel.setText("Colour " + kelvin + " K");
+                latest(newKelvin, kelvin, MainActivity.this::setKelvin);
+            }
+        });
+        colourBox.setVisibility(View.GONE);
+        page.addView(colourBox);
+
+        text(page, 14).setText("Switch off the mains before changing the driver or LED board.");
+
         ScrollView scroll = new ScrollView(this);
         scroll.addView(page);
         setContentView(scroll);
+        showStatus("Looking for the DALI USB...", "", 0);
+        controls(false);
 
         IntentFilter filter = new IntentFilter(PERMISSION);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(answer, filter, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(answer, filter);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(usbNews, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(usbNews, filter);
+
+        io.scheduleWithFixedDelay(this::tick, 0, 1500, TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        visible = true;
+    }
+
+    @Override
+    protected void onStop() {
+        visible = false;
+        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
-        unregisterReceiver(answer);
-        close();
+        closing = true;
+        unregisterReceiver(usbNews);
+        io.execute(this::disconnect);
+        io.shutdown();
         super.onDestroy();
     }
 
-    private void button(LinearLayout page, String label, Runnable action) {
+    private TextView text(LinearLayout parent, int size) {
+        TextView view = new TextView(this);
+        view.setTextSize(size);
+        view.setPadding(0, 8, 0, 8);
+        parent.addView(view);
+        return view;
+    }
+
+    private Button button(LinearLayout parent, String label, Runnable action) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
         b.setOnClickListener(v -> action.run());
-        page.addView(b);
+        parent.addView(b);
+        return b;
     }
 
-    private void say(String text) {
-        runOnUiThread(() -> log.append(text + "\n"));
+    private SeekBar slider(LinearLayout parent, int max) {
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(max);
+        bar.setPadding(32, 32, 32, 32);
+        parent.addView(bar);
+        return bar;
     }
 
-    private void close() {
-        if (link != null) {
-            link.releaseInterface(port);
-            link.close();
-            link = null;
+    private abstract class Drag implements SeekBar.OnSeekBarChangeListener {
+        abstract void moved(int value);
+        @Override
+        public void onProgressChanged(SeekBar bar, int value, boolean byFinger) {
+            if (byFinger) moved(value);
         }
+        @Override
+        public void onStartTrackingTouch(SeekBar bar) { dragging = true; }
+        @Override
+        public void onStopTrackingTouch(SeekBar bar) { dragging = false; }
     }
 
-    private void connect() {
-        if (busy) return;
-        try {
-            close();
-            UsbDevice found = null;
-            say("USB devices the phone sees: " + usb.getDeviceList().size());
-            for (UsbDevice d : usb.getDeviceList().values()) {
-                say(String.format("  %04X:%04X %s", d.getVendorId(), d.getProductId(), d.getProductName()));
-                if (d.getVendorId() == VENDOR && d.getProductId() == PRODUCT) found = d;
-            }
-            if (found == null) {
-                say("DALI USB not found. Check the adapter and replug it.");
-                return;
-            }
-            if (!usb.hasPermission(found)) {
+    private void showStatus(String title, String more, int tint) {
+        runOnUiThread(() -> {
+            status.setText(title);
+            status.setTextColor(tint == 0 ? detail.getCurrentTextColor() : tint);
+            detail.setText(more);
+        });
+    }
+
+    private void controls(boolean ready) {
+        runOnUiThread(() -> {
+            boolean on = ready && !testing;
+            testButton.setEnabled(on);
+            onButton.setEnabled(on);
+            offButton.setEnabled(on);
+            dim.setEnabled(on);
+            colour.setEnabled(on);
+            connectButton.setVisibility(ready ? View.GONE : View.VISIBLE);
+        });
+    }
+
+    private void clearResult() {
+        runOnUiThread(() -> {
+            verdict.setText("");
+            results.removeAllViews();
+        });
+    }
+
+    // ------------------------------------------------------------- USB link
+
+    private UsbDevice find() {
+        for (UsbDevice d : usb.getDeviceList().values()) {
+            if (d.getVendorId() == VENDOR && d.getProductId() == PRODUCT) return d;
+        }
+        return null;
+    }
+
+    private void connect() throws IOException {
+        UsbDevice device = find();
+        if (device == null) {
+            showStatus("No DALI USB", "Plug it into the adapter.", RED);
+            return;
+        }
+        if (!usb.hasPermission(device)) {
+            if (!asked) {
+                asked = true;
                 int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
                 Intent reply = new Intent(PERMISSION).setPackage(getPackageName());
-                usb.requestPermission(found, PendingIntent.getBroadcast(this, 0, reply, flags));
-                return;
+                usb.requestPermission(device, PendingIntent.getBroadcast(this, 0, reply, flags));
+                showStatus("Allow the DALI USB", "Tap OK or Allow in the pop-up.", 0);
             }
-            open(found);
-        } catch (Exception error) {
-            say("Could not connect: " + error);
+            return;
         }
-    }
-
-    private void open(UsbDevice device) {
-        in = out = null;
         port = null;
+        in = out = null;
         for (int i = 0; i < device.getInterfaceCount(); i++) {
             UsbInterface candidate = device.getInterface(i);
             if (candidate.getInterfaceClass() != UsbConstants.USB_CLASS_HID) continue;
@@ -132,69 +315,343 @@ public class MainActivity extends Activity {
             }
             break;
         }
-        if (port == null || in == null) {
-            say("This USB device does not look as expected.");
-            return;
-        }
+        if (port == null || in == null) throw new IOException("Unexpected USB device");
         UsbDeviceConnection opened = usb.openDevice(device);
         if (opened == null || !opened.claimInterface(port, true)) {
             if (opened != null) opened.close();
-            say("Android would not let the app open the DALI USB.");
-            return;
+            throw new IOException("Android would not open the DALI USB");
         }
         link = opened;
-        say("Connected: " + device.getProductName());
     }
 
-    /** Sends one command to every driver (broadcast) and reports the reply. */
-    private void send(String name, int command) {
-        if (link == null) {
-            say("Tap Connect first.");
-            return;
+    private void disconnect() {
+        if (link != null) {
+            link.releaseInterface(port);
+            link.close();
+            link = null;
         }
-        if (busy) return;
-        busy = true;
-        ticket = ticket % 255 + 1;
-        new Thread(() -> {
-            String result;
-            try {
-                result = exchange(name, command, ticket);
-            } catch (Exception error) {
-                result = "failed: " + error;
-            }
-            say(name + ": " + result);
-            runOnUiThread(() -> busy = false);
-        }).start();
+        facts = null;
+        if (!closing) {
+            showStatus("No DALI USB", "Plug it into the adapter.", RED);
+            controls(false);
+        }
     }
 
-    private String exchange(String name, int command, int number) {
+    private void problem(Exception error) {
+        if (error instanceof Gone) {
+            asked = false;
+            disconnect();
+        } else {
+            showStatus("Problem", String.valueOf(error.getMessage()), RED);
+        }
+    }
+
+    /** Run one job on the USB thread, if the interface is connected. */
+    private void submit(Job job) {
+        io.execute(() -> {
+            if (link == null) return;
+            try {
+                job.run();
+            } catch (IOException | RuntimeException error) {
+                problem(error);
+            }
+        });
+    }
+
+    private interface Value { void use(int value) throws IOException; }
+
+    /** While a slider moves, send only its newest position. */
+    private void latest(AtomicInteger box, int value, Value action) {
+        if (box.getAndSet(value) != -1) return; // a send is already waiting
+        submit(() -> {
+            int newest = box.getAndSet(-1);
+            if (newest >= 0) action.use(newest);
+        });
+    }
+
+    // ---------------------------------------------------------- DALI basics
+
+    /** Send one 16-bit DALI message and wait for what comes back. */
+    private int exchange(int address, int data, boolean twice) throws IOException {
+        if (link == null) throw new Gone();
         byte[] reply = new byte[64];
-        // Throw away old messages that are still waiting.
-        for (int i = 0; i < 20 && link.bulkTransfer(in, reply, reply.length, 10) > 0; i++) { }
+        for (int i = 0; i < 20 && link.bulkTransfer(in, reply, reply.length, 5) > 0; i++) { }
 
+        ticket = ticket % 255 + 1;
         byte[] packet = new byte[64];
-        packet[0] = 0x12;          // send this on the DALI wires
-        packet[1] = (byte) number; // to match the reply to the question
-        packet[3] = 0x03;          // a normal 16-bit DALI message
-        packet[6] = (byte) 0xFF;   // everyone
-        packet[7] = (byte) command;
-
+        packet[0] = 0x12;
+        packet[1] = (byte) ticket;
+        packet[2] = (byte) (twice ? 0x20 : 0);
+        packet[3] = 0x03;
+        packet[6] = (byte) address;
+        packet[7] = (byte) data;
         int sent = out != null
                 ? link.bulkTransfer(out, packet, packet.length, 500)
                 : link.controlTransfer(0x21, 0x09, 0x0200, port.getId(), packet, packet.length, 500);
-        if (sent < 0) return "could not send to the interface";
+        if (sent < 0) throw new Gone();
 
-        long end = SystemClock.elapsedRealtime() + 800;
-        while (SystemClock.elapsedRealtime() < end) {
-            if (link.bulkTransfer(in, reply, reply.length, 100) < 9) continue;
-            if (reply[0] != 0x12 || (reply[8] & 0xFF) != number) continue;
+        int echoes = twice ? 2 : 1, answer = WAITING;
+        long end = SystemClock.elapsedRealtime() + 600;
+        while (echoes > 0 || answer == WAITING) {
+            if (SystemClock.elapsedRealtime() > end) {
+                if (find() == null) throw new Gone();
+                throw new IOException("The DALI USB did not answer in time");
+            }
+            if (link.bulkTransfer(in, reply, reply.length, 50) < 9) continue;
+            if (reply[0] != 0x12 || (reply[8] & 0xFF) != ticket) continue;
             int type = reply[1] & 0xFF, value = reply[5] & 0xFF;
-            boolean ask = name.equals("ask");
-            if (type == 0x72) return ask ? "YES, a driver replied" : "Reply " + value;
-            if (type == 0x71) return ask ? "NO driver replied. Check mains and DALI wires." : "Sent";
-            if (type == 0x77 && value == 3) return "YES, several drivers replied together";
-            if (type == 0x77 && value == 2) return "DALI wires are shorted or have no power";
+            if (type == 0x73) echoes--;                 // our message went out
+            else if (type == 0x72) answer = value;      // a driver answered
+            else if (type == 0x71) answer = NO_REPLY;
+            else if (type == 0x77 && value == 3) answer = COLLISION;
+            else if (type == 0x77 && value == 2) {
+                throw new IOException("DALI wires are shorted or have no power");
+            }
         }
-        return "the interface did not answer";
+        return answer;
+    }
+
+    private int exchange(int address, int data) throws IOException {
+        return exchange(address, data, false);
+    }
+
+    /** A number from the driver, or -1 if it did not give a clear one. */
+    private int ask(int question) throws IOException {
+        int answer = exchange(EVERYONE, question);
+        return answer >= 0 ? answer : NO_REPLY;
+    }
+
+    private boolean yes(int question) throws IOException {
+        return exchange(EVERYONE, question) != NO_REPLY;
+    }
+
+    private int colourCommand(int command) throws IOException {
+        exchange(ENABLE_TYPE, 8); // unlocks colour commands for the next message
+        return exchange(EVERYONE, command);
+    }
+
+    /** A colour temperature in kelvin, or 0 if it could not be read. */
+    private int readKelvin(int which) throws IOException {
+        ask(ACTUAL_LEVEL);
+        exchange(SET_DTR0, which);
+        int high = colourCommand(QUERY_COLOUR);
+        int low = ask(READ_DTR0);
+        if (high < 0 || high == 255 || low < 0) return 0;
+        int mirek = high * 256 + low;
+        return mirek > 0 ? Math.round(1_000_000f / mirek) : 0;
+    }
+
+    private void setKelvin(int kelvin) throws IOException {
+        if (facts == null || facts.warm == 0) return;
+        int wanted = Math.max(facts.warm, Math.min(facts.cool, kelvin));
+        int mirek = Math.round(1_000_000f / wanted);
+        exchange(SET_DTR0, mirek & 0xFF);
+        exchange(SET_DTR1, mirek >> 8);
+        colourCommand(SET_TC);
+        colourCommand(ACTIVATE);
+    }
+
+    private Facts readFacts() throws IOException {
+        Facts f = new Facts();
+        int first = ask(DEVICE_TYPE);
+        if (first == 8) f.colourDriver = true;
+        if (first == 255) { // more than one type: ask for each
+            for (int i = 0; i < 16; i++) {
+                int next = ask(NEXT_TYPE);
+                if (next < 0 || next == 254) break;
+                if (next == 8) f.colourDriver = true;
+            }
+        }
+        if (f.colourDriver) {
+            int warm = readKelvin(TC_WARMEST);
+            int cool = readKelvin(TC_COOLEST);
+            if (warm > 0 && cool > warm) {
+                f.warm = warm;
+                f.cool = cool;
+            }
+        }
+        f.min = ask(MIN_LEVEL);
+        f.max = ask(MAX_LEVEL);
+        return f;
+    }
+
+    private static int arcFor(int percent) {
+        if (percent <= 0) return 0;
+        long arc = Math.round((Math.log10(percent) + 1) * 253 / 3.0 + 1);
+        return (int) Math.max(1, Math.min(254, arc));
+    }
+
+    private static int percentFor(int arc) {
+        if (arc <= 0) return 0;
+        return (int) Math.round(Math.pow(10, (arc - 1) / (253 / 3.0) - 1));
+    }
+
+    // ---------------------------------------------------------- live status
+
+    private void tick() {
+        if (!visible || closing) return;
+        try {
+            if (link == null) {
+                connect();
+                if (link == null) return;
+            }
+            if (!yes(PRESENT)) {
+                facts = null;
+                driverWasThere = false;
+                showStatus("No driver detected", "Check its mains supply and the two DALI wires.", RED);
+                showDriver(null, NO_REPLY, 0, false);
+            } else {
+                if (!driverWasThere) clearResult(); // a new driver: forget the old result
+                driverWasThere = true;
+                if (facts == null || facts.min < 0) facts = readFacts();
+                int arc = ask(ACTUAL_LEVEL);
+                if (arc == 255) arc = NO_REPLY;
+                int kelvin = facts.warm > 0 ? readKelvin(TC_NOW) : 0;
+                showDriver(facts, arc, kelvin, yes(LAMP_FAILURE));
+            }
+            controls(true);
+        } catch (IOException | RuntimeException error) {
+            problem(error);
+        }
+    }
+
+    private void showDriver(Facts f, int arc, int kelvin, boolean lampFailure) {
+        if (f != null) {
+            String more = arc < 0 ? "Level unclear. Connect only one driver."
+                    : arc == 0 ? "Off" : "Level " + arc + ", lowest it can do " + f.min;
+            if (lampFailure) showStatus("Lamp failure", "Check the LED board. " + more, RED);
+            else showStatus("Driver connected", more, GREEN);
+        }
+        runOnUiThread(() -> {
+            if (!dragging && f != null && arc >= 0) {
+                if (arcFor(dim.getProgress()) != arc) dim.setProgress(percentFor(arc));
+                level.setText("Brightness " + dim.getProgress() + " %");
+            }
+            if (f == null || f.warm == 0) {
+                colourBox.setVisibility(View.GONE);
+                return;
+            }
+            colourBox.setVisibility(View.VISIBLE);
+            warmest = f.warm;
+            colour.setMax(f.cool - f.warm);
+            if (!dragging && kelvin > 0) {
+                colour.setProgress(kelvin - f.warm);
+                colourLabel.setText("Colour " + kelvin + " K");
+            }
+        });
+    }
+
+    // ----------------------------------------------------------------- test
+
+    private void startTest() {
+        if (testing) return;
+        testing = true;
+        controls(true);
+        clearResult();
+        verdict.post(() -> {
+            verdict.setTextColor(status.getCurrentTextColor());
+            verdict.setText("Testing...");
+        });
+        io.execute(() -> {
+            List<Step> steps = new ArrayList<>();
+            try {
+                runTest(steps);
+            } catch (IOException | RuntimeException error) {
+                steps.add(new Step(false, "Test stopped: " + error.getMessage()));
+                problem(error);
+            }
+            testing = false;
+            if (!closing) {
+                showResult(steps);
+                controls(link != null);
+            }
+        });
+    }
+
+    private void note(List<Step> steps, boolean ok, String text) {
+        steps.add(new Step(ok, text));
+        runOnUiThread(() -> line(ok, text));
+    }
+
+    private void line(boolean ok, String text) {
+        TextView row = text(results, 18);
+        row.setText((ok ? "✓  " : "✗  ") + text);
+        row.setTextColor(ok ? GREEN : RED);
+    }
+
+    private void showResult(List<Step> steps) {
+        boolean passed = !steps.isEmpty();
+        for (Step s : steps) passed &= s.ok;
+        boolean result = passed;
+        String time = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+        runOnUiThread(() -> {
+            results.removeAllViews();
+            verdict.setText(result ? "PASS" : "FAIL");
+            verdict.setTextColor(result ? GREEN : RED);
+            for (Step s : steps) line(s.ok, s.text);
+            text(results, 14).setText("Tested at " + time);
+        });
+    }
+
+    /** Step the driver through its levels and read back what it did. */
+    private void runTest(List<Step> steps) throws IOException {
+        if (!yes(PRESENT)) {
+            driverWasThere = false;
+            note(steps, false, "No reply. Check mains and the two DALI wires.");
+            return;
+        }
+        driverWasThere = true;
+        note(steps, true, "Driver replies");
+        facts = readFacts();
+        Facts f = facts;
+        if (f.min < 0 || f.max < 0) {
+            note(steps, false, "No clear answer. Connect only one driver at a time.");
+            return;
+        }
+        int oldKelvin = f.warm > 0 ? readKelvin(TC_NOW) : 0;
+
+        exchange(EVERYONE, MAXIMUM);
+        check(steps, "Full", f.max);
+        boolean failed = yes(LAMP_FAILURE);
+        note(steps, !failed, failed ? "LED load: driver reports lamp failure" : "LED load: no fault reported");
+
+        int half = arcFor(50);
+        exchange(EVERYONE_LEVEL, half);
+        check(steps, "50 %", Math.max(f.min, Math.min(f.max, half)));
+        exchange(EVERYONE_LEVEL, 1);
+        check(steps, "Lowest", f.min);
+
+        if (f.colourDriver && f.warm == 0) {
+            note(steps, false, "Colour driver, but its range could not be read. Not tested.");
+        }
+        if (f.warm > 0) {
+            checkColour(steps, "Warm white", f.warm);
+            checkColour(steps, "Cool white", f.cool);
+            if (oldKelvin > 0) setKelvin(oldKelvin); // put the colour back
+        }
+
+        exchange(EVERYONE, OFF);
+        check(steps, "Off", 0);
+    }
+
+    private void pause() throws IOException {
+        SystemClock.sleep(1500); // time for the operator to watch the light
+        if (closing) throw new IOException("App closed");
+    }
+
+    private void check(List<Step> steps, String name, int expected) throws IOException {
+        pause();
+        int got = ask(ACTUAL_LEVEL);
+        note(steps, got == expected, name + ": asked " + expected + ", driver says "
+                + (got < 0 ? "nothing clear" : String.valueOf(got)));
+    }
+
+    private void checkColour(List<Step> steps, String name, int kelvin) throws IOException {
+        exchange(EVERYONE_LEVEL, 254);
+        setKelvin(kelvin);
+        pause();
+        int got = readKelvin(TC_NOW);
+        note(steps, got > 0 && Math.abs(got - kelvin) <= 150,
+                name + ": asked " + kelvin + " K, driver says " + (got > 0 ? got + " K" : "nothing clear"));
     }
 }
