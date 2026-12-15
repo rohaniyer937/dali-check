@@ -7,7 +7,7 @@
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <uses-feature android:name="android.hardware.usb.host" />
 
-    <application android:label="DALI check" android:allowBackup="false">
+    <application android:label="DALI check" android:icon="@mipmap/ic_launcher" android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"

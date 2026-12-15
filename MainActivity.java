@@ -141,7 +141,7 @@ public class MainActivity extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(48, 48, 48, 48);
 
-        text(page, 14).setText("DALI tester, version 1.1");
+        text(page, 14).setText("DALI tester, version 1.2");
         status = text(page, 24);
         status.setTypeface(Typeface.DEFAULT_BOLD);
         detail = text(page, 16);
@@ -499,9 +499,14 @@ public class MainActivity extends Activity {
     private boolean isTunable() throws IOException {
         int first = ask(DEVICE_TYPE);
         if (first == 8) return true;
+        // Drivers of different kinds (for example DT6 and DT8) answer differently,
+        // so their replies collide. That means a mixed light: show the colour slider.
+        // Drivers that cannot do colour simply ignore the colour commands.
+        if (whole && first == COLLISION) return true;
         if (first == 255) {
             for (int i = 0; i < 16; i++) {
                 int next = ask(NEXT_TYPE);
+                if (whole && next == COLLISION) return true;
                 if (next < 0 || next == 254) break;
                 if (next == 8) return true;
             }
