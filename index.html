@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DALI USB check</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font:18px system-ui, sans-serif; max-width:600px; margin:auto; padding:16px; }
+  button { font:inherit; padding:14px 20px; margin:6px 6px 0 0; }
+  #log { white-space:pre-wrap; font:15px ui-monospace, monospace; margin-top:16px; }
+</style>
+</head>
+<body>
+<h1>DALI USB check</h1>
+<p>Power the rig, plug in the DALI USB, then tap Connect.</p>
+<button id="connect">1. Connect</button>
+<button data-cmd="ask">2. Any driver there?</button>
+<button data-cmd="off">Off</button>
+<button data-cmd="on">On</button>
+<div id="log" aria-live="polite"></div>
+<script>
+// Talks to the Tridonic DALI USB straight from the browser (WebHID).
+// The message layout is the same one python-dali uses.
+const log = text => document.getElementById('log').textContent += text + '\n';
+
+// [address byte, command byte]. 0xFF means "everyone" (broadcast).
+const COMMANDS = { ask: [0xFF, 0x91], off: [0xFF, 0x00], on: [0xFF, 0x05] };
+let device = null, seq = 0, onReply = null;
+
+function buildPacket(ticket, [address, command]) {
+  const packet = new Uint8Array(64);
+  packet[0] = 0x12;      // "send this on the DALI wires"
+  packet[1] = ticket;    // to match the reply to the question
+  packet[3] = 0x03;      // a normal 16-bit DALI message
+  packet[6] = address;
+  packet[7] = command;
+  return packet;
+}
+
+// Returns text for a finished reply, or null if this message is not the end.
+function readReply(data, ticket, name) {
+  if (data[0] !== 0x12 || data[8] !== ticket) return null;
+  if (data[1] === 0x72) return name === 'ask' ? 'YES, a driver replied' : 'Reply ' + data[5];
+  if (data[1] === 0x71) return name === 'ask' ? 'NO driver replied. Check mains and DALI wires.' : 'Sent';
+  if (data[1] === 0x77 && data[5] === 3) return 'YES, several drivers replied together';
+  if (data[1] === 0x77 && data[5] === 2) return 'DALI wires are shorted or have no power';
+  return null;
+}
+
+document.getElementById('connect').onclick = async () => {
+  if (!navigator.hid) return log('This browser cannot use USB devices this way (no WebHID).');
+  try {
+    [device] = await navigator.hid.requestDevice({ filters: [{ vendorId: 0x17B5, productId: 0x0020 }] });
+    if (!device) return log('No device chosen. If the list was empty, the interface was not detected.');
+    if (!device.opened) await device.open();
+    device.oninputreport = e => onReply && onReply(new Uint8Array(e.data.buffer));
+    log('Connected: ' + (device.productName || 'DALI USB'));
+  } catch (error) { log('Could not connect: ' + error.message); }
+};
+
+async function send(name) {
+  if (!device?.opened) return log('Tap Connect first.');
+  seq = seq % 255 + 1;
+  const ticket = seq;
+  const reply = new Promise(resolve => {
+    const timer = setTimeout(() => resolve('The interface did not answer'), 800);
+    onReply = data => {
+      const text = readReply(data, ticket, name);
+      if (text) { clearTimeout(timer); resolve(text); }
+    };
+  });
+  try {
+    await device.sendReport(0, buildPacket(ticket, COMMANDS[name]));
+    log(name + ': ' + await reply);
+  } catch (error) { log('Could not send: ' + error.message); }
+}
+
+let busy = false;
+document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = async () => {
+  if (busy) return;
+  busy = true;
+  await send(b.dataset.cmd);
+  busy = false;
+});
+</script>
+</body>
+</html>
